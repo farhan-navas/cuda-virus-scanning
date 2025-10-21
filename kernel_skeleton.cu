@@ -1,6 +1,4 @@
-#include "kseq/kseq.h"
 #include "common.h"
-
 #include <cuda_runtime.h>
 #include <algorithm>
 #include <cstdint>
@@ -8,24 +6,32 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+#include <cctype>
 
-// CUDA error macro
-// #define CUDA_CHECK(stmt)                                                     \
-//     do {                                                                     \
-//         cudaError_t err = (stmt);                                            \
-//         if (err != cudaSuccess) {                                            \
-//             throw std::runtime_error(std::string("CUDA error: ") +           \
-//                                      cudaGetErrorString(err));               \
-//         }                                                                    \
-//     } while (0)
+#define CUDA_CHECK(stmt)                                                     \
+    do {                                                                     \
+        cudaError_t err = (stmt);                                            \
+        if (err != cudaSuccess) {                                            \
+            throw std::runtime_error(std::string("CUDA error: ") +           \
+                                     cudaGetErrorString(err));               \
+        }                                                                    \
+    } while (0)
+
+// Device helper: case-insensitive character comparison
+__device__ __forceinline__
+char to_upper(char c) {
+    if (c >= 'a' && c <= 'z') {
+        return c - ('a' - 'A');
+    }
+    return c;
+}
 
 // ----------------------------------
 // Device kernel: best window per pair
 // ----------------------------------
 // We use a 64-bit "key" to encode (sum, start_pos) so atomicMax picks the best:
-// key = ((uint64_t)(sum + 1) << 32) | (uint64_t)start_pos
-// "+1" avoids ambiguity with an initial 0 (meaning "no match found").
-// not so sure about this for now if tie-break: if sums are equal, larger start_pos wins (closer to end).
+// key = ((uint64_t)(sum + 1) << 32) | (uint64_t)(0xFFFFFFFF - start_pos)
+// The inverted start_pos ensures that in case of tie (same sum), EARLIER position wins
 __global__
 void best_window_kernel(const char* __restrict__ sample,
                         int sample_len,
@@ -44,14 +50,15 @@ void best_window_kernel(const char* __restrict__ sample,
 
     // Check if the window starting at tid is an exact match,
     // considering 'N' as a wildcard (i.e., mismatch only when both are not 'N' and letters differ)
+    // Now with case-insensitive comparison
     const char* s_ptr = sample + tid;
     const char* q_ptr = sample_qual + tid;
 
     bool mismatch = false;
     // Early-exit loop
     for (int j = 0; j < sig_len; ++j) {
-        char s = s_ptr[j];
-        char g = sig[j];
+        char s = to_upper(s_ptr[j]);
+        char g = to_upper(sig[j]);
         if (g != 'N' && s != 'N' && s != g) {
             mismatch = true;
             break;
@@ -63,14 +70,15 @@ void best_window_kernel(const char* __restrict__ sample,
     // Compute sum of Phred scores (Phred = qual_char - 33) over the window
     int sum = 0;
     for (int j = 0; j < sig_len; ++j) {
-        // Quality is Sanger-encoded. Clamp at 0+ if needed, but generator already ensures range.
+        // Quality is Sanger-encoded. Clamp at 0+ if needed
         int phred = static_cast<int>(q_ptr[j]) - 33;
         if (phred < 0) phred = 0;
         sum += phred;
     }
 
+    // Invert start_pos so that in case of tie (same sum), earlier position wins
     unsigned long long key = ( (static_cast<unsigned long long>(sum + 1) << 32) |
-                               static_cast<unsigned long long>(tid) );
+                               static_cast<unsigned long long>(0xFFFFFFFF - tid) );
 
     // AtomicMax across all windows
     atomicMax(best_key_out, key);
@@ -106,7 +114,11 @@ void runMatcher(const std::vector<klibpp::KSeq>& samples,
                 std::vector<MatchResult>& matches)
 {
     matches.clear();
-    matches.resize(samples.size());
+    // Don't pre-size - we'll only add samples that have matches
+
+    if (samples.empty() || signatures.empty()) {
+        return; // Nothing to match
+    }
 
     // Host-side: pull out names, sequences, quals for packing
     std::vector<std::string> sample_names, sample_seqs, sample_quals;
@@ -142,6 +154,11 @@ void runMatcher(const std::vector<klibpp::KSeq>& samples,
     pack_strings(sample_quals, h_quals_flat,  h_q_offsets, h_q_lengths);
     pack_strings(sig_seqs,    h_sigs_flat,    h_g_offsets, h_g_lengths);
 
+    // Safety check
+    if (h_samples_flat.empty() || h_sigs_flat.empty()) {
+        return;
+    }
+
     // Device buffers for sample & qual & signatures (flat)
     char *d_samples = nullptr, *d_quals = nullptr, *d_sigs = nullptr;
     CUDA_CHECK(cudaMalloc(&d_samples, h_samples_flat.size()));
@@ -158,6 +175,11 @@ void runMatcher(const std::vector<klibpp::KSeq>& samples,
         const int s_len = h_s_lengths[si];
         const int q_off = h_q_offsets[si];
         const int q_len = h_q_lengths[si]; // should equal s_len
+
+        // Skip empty samples
+        if (s_len == 0) {
+            continue;
+        }
 
         // Integrity hash: sum of all Phred in the whole sample, mod 97
         long long hash_sum = 0;
@@ -176,8 +198,8 @@ void runMatcher(const std::vector<klibpp::KSeq>& samples,
             const int g_off = h_g_offsets[gi];
             const int g_len = h_g_lengths[gi];
 
-            // Early skip if signature longer than sample
-            if (g_len > s_len) {
+            // Early skip if signature longer than sample or empty
+            if (g_len > s_len || g_len == 0) {
                 continue;
             }
 
@@ -190,8 +212,8 @@ void runMatcher(const std::vector<klibpp::KSeq>& samples,
             int total_windows = s_len - g_len + 1;
             int block = 256;
             int grid  = (total_windows + block - 1) / block;
-            if (grid == 0) {
-                // should not happen due to early skip
+            
+            if (grid <= 0 || total_windows <= 0) {
                 CUDA_CHECK(cudaFree(d_best_key));
                 continue;
             }
@@ -215,8 +237,9 @@ void runMatcher(const std::vector<klibpp::KSeq>& samples,
                 continue;
             }
 
-            // Decode key
-            unsigned int start = static_cast<unsigned int>(h_best_key & 0xFFFFFFFFULL);
+            // Decode key (remember we inverted start_pos)
+            unsigned int start_inverted = static_cast<unsigned int>(h_best_key & 0xFFFFFFFFULL);
+            unsigned int start = 0xFFFFFFFF - start_inverted; // Undo inversion
             unsigned int sum_p1 = static_cast<unsigned int>(h_best_key >> 32);
             int best_sum = static_cast<int>(sum_p1) - 1; // undo "+1"
 
@@ -234,19 +257,16 @@ void runMatcher(const std::vector<klibpp::KSeq>& samples,
             }
         }
 
-        // Fill the result
-        MatchResult r;
-        r.sample_name = sample_names[si];
+        // Only add result if a match was found
         if (best_sig_idx >= 0) {
+            MatchResult r;
+            r.sample_name = sample_names[si];
             r.signature_name = sig_names[best_sig_idx];
             r.match_score = best_score;
-        } else {
-            // If absolutely no match across all signatures, define stable output
-            r.signature_name = "";
-            r.match_score = 0.0;
+            r.integrity_hash = integrity;
+            matches.push_back(std::move(r));
         }
-        r.integrity_hash = integrity;
-        matches[si] = std::move(r);
+        // If no match found (best_sig_idx < 0), don't add anything to matches vector
     }
 
     // Cleanup device buffers
@@ -254,3 +274,4 @@ void runMatcher(const std::vector<klibpp::KSeq>& samples,
     CUDA_CHECK(cudaFree(d_quals));
     CUDA_CHECK(cudaFree(d_sigs));
 }
+
