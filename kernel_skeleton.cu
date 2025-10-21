@@ -27,18 +27,20 @@ char to_upper(char c) {
 }
 
 // ----------------------------------
-// Device kernel: best window per pair
+// Device kernel: find ALL matching windows
 // ----------------------------------
-// We use a 64-bit "key" to encode (sum, start_pos) so atomicMax picks the best:
-// key = ((uint64_t)(sum + 1) << 32) | (uint64_t)(0xFFFFFFFF - start_pos)
-// The inverted start_pos ensures that in case of tie (same sum), EARLIER position wins
+// Instead of using atomicMax to find the best, we store all matches
+// Each thread checks one window and writes to output if it's a match
 __global__
-void best_window_kernel(const char* __restrict__ sample,
-                        int sample_len,
-                        const char* __restrict__ sample_qual,
-                        const char* __restrict__ sig,
-                        int sig_len,
-                        unsigned long long* __restrict__ best_key_out)
+void find_all_matches_kernel(const char* __restrict__ sample,
+                              int sample_len,
+                              const char* __restrict__ sample_qual,
+                              const char* __restrict__ sig,
+                              int sig_len,
+                              int* __restrict__ match_positions,
+                              int* __restrict__ match_scores,
+                              int* __restrict__ match_count,
+                              int max_matches)
 {
     int total_windows = sample_len - sig_len + 1;
     if (total_windows <= 0) {
@@ -76,12 +78,14 @@ void best_window_kernel(const char* __restrict__ sample,
         sum += phred;
     }
 
-    // Invert start_pos so that in case of tie (same sum), earlier position wins
-    unsigned long long key = ( (static_cast<unsigned long long>(sum + 1) << 32) |
-                               static_cast<unsigned long long>(0xFFFFFFFF - tid) );
-
-    // AtomicMax across all windows
-    atomicMax(best_key_out, key);
+    // Atomically reserve a slot in the output array
+    int index = atomicAdd(match_count, 1);
+    
+    // Only write if we haven't exceeded max_matches
+    if (index < max_matches) {
+        match_positions[index] = tid;
+        match_scores[index] = sum;
+    }
 }
 
 // Helper: pack strings
@@ -114,7 +118,6 @@ void runMatcher(const std::vector<klibpp::KSeq>& samples,
                 std::vector<MatchResult>& matches)
 {
     matches.clear();
-    // Don't pre-size - we'll only add samples that have matches
 
     if (samples.empty() || signatures.empty()) {
         return; // Nothing to match
@@ -169,7 +172,7 @@ void runMatcher(const std::vector<klibpp::KSeq>& samples,
     CUDA_CHECK(cudaMemcpy(d_quals,   h_quals_flat.data(),   h_quals_flat.size(),   cudaMemcpyHostToDevice));
     CUDA_CHECK(cudaMemcpy(d_sigs,    h_sigs_flat.data(),    h_sigs_flat.size(),    cudaMemcpyHostToDevice));
 
-    // For each sample: compute integrity hash (CPU), then scan signatures (GPU) and pick best
+    // For each sample: compute integrity hash (CPU), then scan signatures (GPU) and record ALL matches
     for (size_t si = 0; si < samples.size(); ++si) {
         const int s_off = h_s_offsets[si];
         const int s_len = h_s_lengths[si];
@@ -190,10 +193,7 @@ void runMatcher(const std::vector<klibpp::KSeq>& samples,
         }
         int integrity = static_cast<int>( (hash_sum % 97 + 97) % 97 );
 
-        // Track the best signature for this sample
-        double best_score = -1.0;
-        int    best_sig_idx = -1;
-
+        // Collect all matches for this sample
         for (size_t gi = 0; gi < signatures.size(); ++gi) {
             const int g_off = h_g_offsets[gi];
             const int g_len = h_g_lengths[gi];
@@ -203,70 +203,80 @@ void runMatcher(const std::vector<klibpp::KSeq>& samples,
                 continue;
             }
 
-            // Allocate a single 64-bit "best key" on device for this (sample, signature) pair
-            unsigned long long *d_best_key = nullptr;
-            CUDA_CHECK(cudaMalloc(&d_best_key, sizeof(unsigned long long)));
-            CUDA_CHECK(cudaMemset(d_best_key, 0, sizeof(unsigned long long))); // 0 means "no match seen yet"
+            int total_windows = s_len - g_len + 1;
+            
+            // Allocate device memory for storing all matches (worst case: all windows match)
+            int max_matches = total_windows;
+            int *d_match_positions = nullptr;
+            int *d_match_scores = nullptr;
+            int *d_match_count = nullptr;
+            
+            CUDA_CHECK(cudaMalloc(&d_match_positions, max_matches * sizeof(int)));
+            CUDA_CHECK(cudaMalloc(&d_match_scores, max_matches * sizeof(int)));
+            CUDA_CHECK(cudaMalloc(&d_match_count, sizeof(int)));
+            CUDA_CHECK(cudaMemset(d_match_count, 0, sizeof(int)));
 
             // Launch: one thread per window start
-            int total_windows = s_len - g_len + 1;
             int block = 256;
             int grid  = (total_windows + block - 1) / block;
             
             if (grid <= 0 || total_windows <= 0) {
-                CUDA_CHECK(cudaFree(d_best_key));
+                CUDA_CHECK(cudaFree(d_match_positions));
+                CUDA_CHECK(cudaFree(d_match_scores));
+                CUDA_CHECK(cudaFree(d_match_count));
                 continue;
             }
 
-            best_window_kernel<<<grid, block>>>(
+            find_all_matches_kernel<<<grid, block>>>(
                 d_samples + s_off, s_len,
                 d_quals   + q_off,
                 d_sigs    + g_off, g_len,
-                d_best_key
+                d_match_positions,
+                d_match_scores,
+                d_match_count,
+                max_matches
             );
             CUDA_CHECK(cudaGetLastError());
             CUDA_CHECK(cudaDeviceSynchronize());
 
-            // Copy back the best result
-            unsigned long long h_best_key = 0;
-            CUDA_CHECK(cudaMemcpy(&h_best_key, d_best_key, sizeof(unsigned long long), cudaMemcpyDeviceToHost));
-            CUDA_CHECK(cudaFree(d_best_key));
+            // Copy back the match count
+            int h_match_count = 0;
+            CUDA_CHECK(cudaMemcpy(&h_match_count, d_match_count, sizeof(int), cudaMemcpyDeviceToHost));
 
-            if (h_best_key == 0ULL) {
-                // no exact match found for this signature in this sample
-                continue;
-            }
+            if (h_match_count > 0) {
+                // Limit to actual buffer size in case of overflow
+                if (h_match_count > max_matches) {
+                    h_match_count = max_matches;
+                }
 
-            // Decode key (remember we inverted start_pos)
-            unsigned int start_inverted = static_cast<unsigned int>(h_best_key & 0xFFFFFFFFULL);
-            unsigned int start = 0xFFFFFFFF - start_inverted; // Undo inversion
-            unsigned int sum_p1 = static_cast<unsigned int>(h_best_key >> 32);
-            int best_sum = static_cast<int>(sum_p1) - 1; // undo "+1"
+                // Copy back all match positions and scores
+                std::vector<int> h_positions(h_match_count);
+                std::vector<int> h_scores(h_match_count);
+                
+                CUDA_CHECK(cudaMemcpy(h_positions.data(), d_match_positions, 
+                                     h_match_count * sizeof(int), cudaMemcpyDeviceToHost));
+                CUDA_CHECK(cudaMemcpy(h_scores.data(), d_match_scores, 
+                                     h_match_count * sizeof(int), cudaMemcpyDeviceToHost));
 
-            // Compute average Phred over the window
-            double score = static_cast<double>(best_sum) / static_cast<double>(g_len);
-
-            // Pick best signature for sample; tie-break by lexicographic signature name
-            if (score > best_score) {
-                best_score = score;
-                best_sig_idx = static_cast<int>(gi);
-            } else if (score == best_score && best_sig_idx >= 0) {
-                if (sig_names[gi] < sig_names[best_sig_idx]) {
-                    best_sig_idx = static_cast<int>(gi);
+                // Create a MatchResult for each match found
+                for (int i = 0; i < h_match_count; ++i) {
+                    MatchResult r;
+                    r.sample_name = sample_names[si];
+                    r.signature_name = sig_names[gi];
+                    
+                    // Compute average Phred score for this match
+                    double score = static_cast<double>(h_scores[i]) / static_cast<double>(g_len);
+                    r.match_score = score;
+                    r.integrity_hash = integrity;
+                    
+                    matches.push_back(r);
                 }
             }
-        }
 
-        // Only add result if a match was found
-        if (best_sig_idx >= 0) {
-            MatchResult r;
-            r.sample_name = sample_names[si];
-            r.signature_name = sig_names[best_sig_idx];
-            r.match_score = best_score;
-            r.integrity_hash = integrity;
-            matches.push_back(std::move(r));
+            CUDA_CHECK(cudaFree(d_match_positions));
+            CUDA_CHECK(cudaFree(d_match_scores));
+            CUDA_CHECK(cudaFree(d_match_count));
         }
-        // If no match found (best_sig_idx < 0), don't add anything to matches vector
     }
 
     // Cleanup device buffers
