@@ -1,4 +1,6 @@
+#include "kseq/kseq.h"
 #include "common.h"
+
 #include <cuda_runtime.h>
 #include <algorithm>
 #include <cstdint>
@@ -16,132 +18,134 @@
         }                                                                    \
     } while (0)
 
+#ifndef MAX_SHARED_SIG_LEN
 #define MAX_SHARED_SIG_LEN 4096
+#endif
+
+#ifndef BATCH_SIZE
+#define BATCH_SIZE 1024
+#endif
 
 // ----------------------------------
-// HYPER-OPTIMIZED kernel
+// Kernel: one thread per (sample_in_batch, signature)
+// Inside each thread: scan all windows, keep best by
+// (sum of Phred, tie → rightmost start). Write best_sum (or -1 if none).
 // ----------------------------------
 __global__
-void hyper_optimized_kernel(const char* __restrict__ sample,
-                             int sample_len,
-                             const char* __restrict__ sample_qual,
-                             const char* __restrict__ sig,
-                             int sig_len,
-                             int* __restrict__ match_positions,
-                             int* __restrict__ match_scores,
-                             int* __restrict__ match_count,
-                             int max_matches)
+void pair_scan_kernel(const char* __restrict__ samples_flat,
+                      const char* __restrict__ quals_flat,
+                      const int*  __restrict__ s_offsets,
+                      const int*  __restrict__ s_lengths,
+                      int num_samples_batch,
+
+                      const char* __restrict__ sigs_flat,
+                      const int*  __restrict__ g_offsets,
+                      const int*  __restrict__ g_lengths,
+                      int num_sigs,
+
+                      int* __restrict__ out_best_sum)  // len = num_samples_batch * num_sigs
 {
+    const int tid = blockIdx.x * blockDim.x + threadIdx.x;
+    const int total_pairs = num_samples_batch * num_sigs;
+    if (tid >= total_pairs) return;
+
+    const int bi = tid / num_sigs;   // sample index within batch
+    const int gi = tid % num_sigs;   // signature index
+
+    const int s_off = s_offsets[bi];
+    const int s_len = s_lengths[bi];
+    const int g_off = g_offsets[gi];
+    const int g_len = g_lengths[gi];
+
+    if (g_len <= 0 || s_len <= 0 || g_len > s_len) {
+        out_best_sum[tid] = -1;
+        return;
+    }
+
+    const char* s_base = samples_flat + s_off;
+    const char* q_base = quals_flat   + s_off;  // quals flattened in the same order/lengths
+    const char* g_base = sigs_flat    + g_off;
+
+    // Optional: stage signature into shared memory (per-block), when it fits
     __shared__ char shared_sig[MAX_SHARED_SIG_LEN];
-    
-    int total_windows = sample_len - sig_len + 1;
-    if (total_windows <= 0) return;
+    const char* sig_ptr = g_base;
 
-    // Load signature into shared memory cooperatively
-    if (sig_len <= MAX_SHARED_SIG_LEN) {
-        for (int i = threadIdx.x; i < sig_len; i += blockDim.x) {
-            shared_sig[i] = sig[i];
-        }
+    // To safely share across all threads in block for potentially different gi,
+    // we only use shared memory if ALL threads in the block target the same signature.
+    // In this thread-per-pair model, threads in a block likely span multiple gi,
+    // so we conservatively skip shared-caching unless num_sigs == 1.
+    if (num_sigs == 1 && g_len <= MAX_SHARED_SIG_LEN) {
+        for (int i = threadIdx.x; i < g_len; i += blockDim.x) shared_sig[i] = g_base[i];
         __syncthreads();
+        sig_ptr = shared_sig;
     }
 
-    int tid = blockIdx.x * blockDim.x + threadIdx.x;
-    
-    // OPTIMIZATION: Process multiple windows per thread if we have excess threads
-    int stride = gridDim.x * blockDim.x;
-    
-    for (int window_pos = tid; window_pos < total_windows; window_pos += stride) {
-        const char* s_ptr = sample + window_pos;
-        const char* q_ptr = sample_qual + window_pos;
-        const char* sig_ptr = (sig_len <= MAX_SHARED_SIG_LEN) ? shared_sig : sig;
+    const int total_windows = s_len - g_len + 1;
 
-        // OPTIMIZATION 1: First character early exit
+    int best_sum   = -1;
+    int best_start = -1;
+
+    // Full sequential scan of windows for this (sample, signature) pair
+    for (int start = 0; start < total_windows; ++start) {
+        const char* s_ptr = s_base + start;
+        const char* q_ptr = q_base + start;
+
+        // Quick first-char reject
         {
-            char first_s = s_ptr[0];
-            char first_g = sig_ptr[0];
-            if (first_g != 'N' && first_s != 'N' && first_s != first_g) {
-                continue;
-            }
+            const char s0 = s_ptr[0];
+            const char g0 = sig_ptr[0];
+            if (g0 != 'N' && s0 != 'N' && s0 != g0) continue;
         }
 
-        // OPTIMIZATION 2: Check every 4th character first (sampling)
-        bool potential_match = true;
-        if (sig_len > 8) {
-            for (int j = 0; j < sig_len; j += 4) {
-                char s = s_ptr[j];
-                char g = sig_ptr[j];
-                if (g != 'N' && s != 'N' && s != g) {
-                    potential_match = false;
-                    break;
-                }
+        // Optional sampled check for long signatures
+        bool ok = true;
+        if (g_len > 8) {
+            #pragma unroll 4
+            for (int j = 0; j < g_len; j += 4) {
+                const char s = s_ptr[j];
+                const char g = sig_ptr[j];
+                if (g != 'N' && s != 'N' && s != g) { ok = false; break; }
             }
-            if (!potential_match) continue;
+            if (!ok) continue;
         }
 
-        // OPTIMIZATION 3: Full check with warp-level early exit
-        bool mismatch = false;
-        
-        if (sig_len <= 16) {
-            // Tiny signatures - fully unrolled
-            #pragma unroll
-            for (int j = 0; j < 16 && j < sig_len; ++j) {
-                char s = s_ptr[j];
-                char g = sig_ptr[j];
-                if (g != 'N' && s != 'N' && s != g) {
-                    mismatch = true;
-                    break;
-                }
-            }
-        } else {
-            // Regular check with unroll hint
-            #pragma unroll 8
-            for (int j = 0; j < sig_len; ++j) {
-                char s = s_ptr[j];
-                char g = sig_ptr[j];
-                if (g != 'N' && s != 'N' && s != g) {
-                    mismatch = true;
-                    break;
-                }
-            }
+        // Full compare with 'N' wildcard
+        #pragma unroll 8
+        for (int j = 0; j < g_len; ++j) {
+            const char s = s_ptr[j];
+            const char g = sig_ptr[j];
+            if (g != 'N' && s != 'N' && s != g) { ok = false; break; }
         }
+        if (!ok) continue;
 
-        if (mismatch) continue;
-
-        // OPTIMIZATION 4: Fast quality sum with vectorization hints
+        // Sum Phred over window (clamp at 0)
         int sum = 0;
-        
-        if (sig_len <= 32) {
-            #pragma unroll
-            for (int j = 0; j < 32 && j < sig_len; ++j) {
-                int phred = static_cast<int>(q_ptr[j]) - 33;
-                phred = max(phred, 0);  // Use max instead of if
-                sum += phred;
-            }
-        } else {
-            #pragma unroll 8
-            for (int j = 0; j < sig_len; ++j) {
-                int phred = static_cast<int>(q_ptr[j]) - 33;
-                phred = max(phred, 0);
-                sum += phred;
-            }
+        #pragma unroll 8
+        for (int j = 0; j < g_len; ++j) {
+            int phred = int(q_ptr[j]) - 33;
+            if (phred < 0) phred = 0;
+            sum += phred;
         }
 
-        // Store result
-        int index = atomicAdd(match_count, 1);
-        if (index < max_matches) {
-            match_positions[index] = window_pos;
-            match_scores[index] = sum;
+        // Keep best by (sum desc, start desc)
+        if (sum > best_sum || (sum == best_sum && start > best_start)) {
+            best_sum   = sum;
+            best_start = start;
         }
     }
+
+    out_best_sum[tid] = best_sum;  // -1 means "no match for this pair"
 }
 
-// Helper: pack strings
+// ----------------------
+// Host helper: pack strings
+// ----------------------
 static void pack_strings(const std::vector<std::string>& input,
                          std::vector<char>& flat,
                          std::vector<int>& offsets,
                          std::vector<int>& lengths)
 {
-    size_t n = input.size();
+    const size_t n = input.size();
     offsets.resize(n);
     lengths.resize(n);
 
@@ -159,17 +163,17 @@ static void pack_strings(const std::vector<std::string>& input,
     }
 }
 
-// Main entry point - AGGRESSIVE KERNEL OPTIMIZATIONS
+// ----------------------
+// Main entry point (host)
+// ----------------------
 void runMatcher(const std::vector<klibpp::KSeq>& samples,
                 const std::vector<klibpp::KSeq>& signatures,
                 std::vector<MatchResult>& matches)
 {
     matches.clear();
+    if (samples.empty() || signatures.empty()) return;
 
-    if (samples.empty() || signatures.empty()) {
-        return;
-    }
-
+    // Extract names/seqs/quals
     std::vector<std::string> sample_names, sample_seqs, sample_quals;
     sample_names.reserve(samples.size());
     sample_seqs.reserve(samples.size());
@@ -181,8 +185,7 @@ void runMatcher(const std::vector<klibpp::KSeq>& samples,
         if (!s.qual.empty() && s.qual.size() == s.seq.size()) {
             sample_quals.push_back(s.qual);
         } else {
-            std::string q(s.seq.size(), '!');
-            sample_quals.push_back(std::move(q));
+            sample_quals.emplace_back(s.seq.size(), '!'); // '!' => Phred 0
         }
     }
 
@@ -194,151 +197,134 @@ void runMatcher(const std::vector<klibpp::KSeq>& samples,
         sig_seqs.push_back(g.seq);
     }
 
-    std::vector<char> h_samples_flat, h_quals_flat, h_sigs_flat;
-    std::vector<int>  h_s_offsets, h_s_lengths, h_q_offsets, h_q_lengths, h_g_offsets, h_g_lengths;
+    // Pack signatures once and copy to device (resident)
+    std::vector<char> h_sigs_flat;
+    std::vector<int>  h_g_offsets, h_g_lengths;
+    pack_strings(sig_seqs, h_sigs_flat, h_g_offsets, h_g_lengths);
 
-    pack_strings(sample_seqs, h_samples_flat, h_s_offsets, h_s_lengths);
-    pack_strings(sample_quals, h_quals_flat,  h_q_offsets, h_q_lengths);
-    pack_strings(sig_seqs,    h_sigs_flat,    h_g_offsets, h_g_lengths);
+    char *d_sigs = nullptr;
+    int  *d_g_offsets = nullptr, *d_g_lengths = nullptr;
+    CUDA_CHECK(cudaMalloc(&d_sigs,      h_sigs_flat.size()));
+    CUDA_CHECK(cudaMalloc(&d_g_offsets, h_g_offsets.size()  * sizeof(int)));
+    CUDA_CHECK(cudaMalloc(&d_g_lengths, h_g_lengths.size()  * sizeof(int)));
 
-    if (h_samples_flat.empty() || h_sigs_flat.empty()) {
-        return;
-    }
+    CUDA_CHECK(cudaMemcpy(d_sigs,      h_sigs_flat.data(), h_sigs_flat.size(), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_g_offsets, h_g_offsets.data(), h_g_offsets.size() * sizeof(int), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_g_lengths, h_g_lengths.data(), h_g_lengths.size() * sizeof(int), cudaMemcpyHostToDevice));
 
-    char *d_samples = nullptr, *d_quals = nullptr, *d_sigs = nullptr;
-    CUDA_CHECK(cudaMalloc(&d_samples, h_samples_flat.size()));
-    CUDA_CHECK(cudaMalloc(&d_quals,   h_quals_flat.size()));
-    CUDA_CHECK(cudaMalloc(&d_sigs,    h_sigs_flat.size()));
-
-    CUDA_CHECK(cudaMemcpy(d_samples, h_samples_flat.data(), h_samples_flat.size(), cudaMemcpyHostToDevice));
-    CUDA_CHECK(cudaMemcpy(d_quals,   h_quals_flat.data(),   h_quals_flat.size(),   cudaMemcpyHostToDevice));
-    CUDA_CHECK(cudaMemcpy(d_sigs,    h_sigs_flat.data(),    h_sigs_flat.size(),    cudaMemcpyHostToDevice));
-
-    int max_possible_matches = 0;
-    for (size_t si = 0; si < samples.size(); ++si) {
-        for (size_t gi = 0; gi < signatures.size(); ++gi) {
-            int s_len = h_s_lengths[si];
-            int g_len = h_g_lengths[gi];
-            if (g_len <= s_len && g_len > 0) {
-                int total_windows = s_len - g_len + 1;
-                if (total_windows > max_possible_matches) {
-                    max_possible_matches = total_windows;
-                }
-            }
-        }
-    }
-
-    int *d_match_positions = nullptr;
-    int *d_match_scores = nullptr;
-    int *d_match_count = nullptr;
-    
-    CUDA_CHECK(cudaMalloc(&d_match_positions, max_possible_matches * sizeof(int)));
-    CUDA_CHECK(cudaMalloc(&d_match_scores, max_possible_matches * sizeof(int)));
-    CUDA_CHECK(cudaMalloc(&d_match_count, sizeof(int)));
-
-    int *h_positions = nullptr;
-    int *h_scores = nullptr;
-    CUDA_CHECK(cudaMallocHost(&h_positions, max_possible_matches * sizeof(int)));
-    CUDA_CHECK(cudaMallocHost(&h_scores, max_possible_matches * sizeof(int)));
-
-    // OPTIMIZATION: Get device properties to choose optimal block size
-    cudaDeviceProp prop;
-    CUDA_CHECK(cudaGetDeviceProperties(&prop, 0));
-    int max_threads_per_block = prop.maxThreadsPerBlock;
-
-    for (size_t si = 0; si < samples.size(); ++si) {
-        const int s_off = h_s_offsets[si];
-        const int s_len = h_s_lengths[si];
-        const int q_off = h_q_offsets[si];
-        const int q_len = h_q_lengths[si];
-
-        if (s_len == 0) continue;
-
-        long long hash_sum = 0;
-        for (int i = 0; i < q_len; ++i) {
-            int phred = static_cast<int>(h_quals_flat[q_off + i]) - 33;
+    // We’ll process samples in batches; for convenience, precompute integrity hashes on host
+    std::vector<int> integrity_hash(samples.size(), 0);
+    for (size_t i = 0; i < samples.size(); ++i) {
+        long long sum = 0;
+        for (char qc : sample_quals[i]) {
+            int phred = int(qc) - 33;
             if (phred < 0) phred = 0;
-            hash_sum += phred;
+            sum += phred;
         }
-        int integrity = static_cast<int>( (hash_sum % 97 + 97) % 97 );
-
-        for (size_t gi = 0; gi < signatures.size(); ++gi) {
-            const int g_off = h_g_offsets[gi];
-            const int g_len = h_g_lengths[gi];
-
-            if (g_len > s_len || g_len == 0) continue;
-
-            int total_windows = s_len - g_len + 1;
-            CUDA_CHECK(cudaMemset(d_match_count, 0, sizeof(int)));
-
-            // OPTIMIZATION: Adaptive block size based on workload
-            int block;
-            int grid;
-            
-            if (total_windows < 256) {
-                // Small workload - use smaller blocks to reduce wasted threads
-                block = 128;
-                grid = 1;
-            } else if (total_windows < 10000) {
-                // Medium workload
-                block = 512;
-                grid = (total_windows + block - 1) / block;
-            } else {
-                // Large workload - maximize occupancy
-                block = min(1024, max_threads_per_block);
-                // Use fewer blocks and let threads process multiple windows
-                grid = min((total_windows + block - 1) / block, 65535);
-            }
-            
-            if (grid <= 0) continue;
-
-            hyper_optimized_kernel<<<grid, block>>>(
-                d_samples + s_off, s_len,
-                d_quals   + q_off,
-                d_sigs    + g_off, g_len,
-                d_match_positions,
-                d_match_scores,
-                d_match_count,
-                max_possible_matches
-            );
-            CUDA_CHECK(cudaGetLastError());
-
-            int h_match_count = 0;
-            CUDA_CHECK(cudaMemcpy(&h_match_count, d_match_count, sizeof(int), cudaMemcpyDeviceToHost));
-
-            if (h_match_count > 0) {
-                if (h_match_count > max_possible_matches) {
-                    h_match_count = max_possible_matches;
-                }
-
-                CUDA_CHECK(cudaMemcpy(h_positions, d_match_positions, 
-                                     h_match_count * sizeof(int), cudaMemcpyDeviceToHost));
-                CUDA_CHECK(cudaMemcpy(h_scores, d_match_scores, 
-                                     h_match_count * sizeof(int), cudaMemcpyDeviceToHost));
-
-                for (int i = 0; i < h_match_count; ++i) {
-                    MatchResult r;
-                    r.sample_name = sample_names[si];
-                    r.signature_name = sig_names[gi];
-                    
-                    double score = static_cast<double>(h_scores[i]) / static_cast<double>(g_len);
-                    r.match_score = score;
-                    r.integrity_hash = integrity;
-                    
-                    matches.push_back(r);
-                }
-            }
-        }
+        integrity_hash[i] = int((sum % 97 + 97) % 97);
     }
 
-    CUDA_CHECK(cudaFree(d_match_positions));
-    CUDA_CHECK(cudaFree(d_match_scores));
-    CUDA_CHECK(cudaFree(d_match_count));
-    CUDA_CHECK(cudaFreeHost(h_positions));
-    CUDA_CHECK(cudaFreeHost(h_scores));
-    
-    CUDA_CHECK(cudaFree(d_samples));
-    CUDA_CHECK(cudaFree(d_quals));
+    matches.reserve(samples.size()); // at most one per sample (only if matched)
+
+    // Batch loop
+    const int num_sigs = static_cast<int>(signatures.size());
+    for (size_t batch_start = 0; batch_start < samples.size(); batch_start += BATCH_SIZE) {
+        const size_t batch_end = std::min(batch_start + size_t(BATCH_SIZE), samples.size());
+        const int batch_len = static_cast<int>(batch_end - batch_start);
+
+        // Slice this batch’s names/seqs/quals
+        std::vector<std::string> batch_seqs;  batch_seqs.reserve(batch_len);
+        std::vector<std::string> batch_quals; batch_quals.reserve(batch_len);
+
+        for (size_t i = batch_start; i < batch_end; ++i) {
+            batch_seqs.push_back(sample_seqs[i]);
+            batch_quals.push_back(sample_quals[i]);
+        }
+
+        // Pack batch samples and quals, and copy to device
+        std::vector<char> h_samples_flat, h_quals_flat;
+        std::vector<int>  h_s_offsets, h_s_lengths;
+        pack_strings(batch_seqs,  h_samples_flat, h_s_offsets, h_s_lengths);
+        pack_strings(batch_quals, h_quals_flat,  h_s_offsets /*reuse index structure*/, h_s_lengths /*reuse*/);
+
+        char *d_samples = nullptr, *d_quals = nullptr;
+        int  *d_s_offsets = nullptr, *d_s_lengths = nullptr;
+        CUDA_CHECK(cudaMalloc(&d_samples,   h_samples_flat.size()));
+        CUDA_CHECK(cudaMalloc(&d_quals,     h_quals_flat.size()));
+        CUDA_CHECK(cudaMalloc(&d_s_offsets, h_s_offsets.size()  * sizeof(int)));
+        CUDA_CHECK(cudaMalloc(&d_s_lengths, h_s_lengths.size()  * sizeof(int)));
+
+        CUDA_CHECK(cudaMemcpy(d_samples,   h_samples_flat.data(), h_samples_flat.size(), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_quals,     h_quals_flat.data(),   h_quals_flat.size(),   cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_s_offsets, h_s_offsets.data(),    h_s_offsets.size() * sizeof(int), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_s_lengths, h_s_lengths.data(),    h_s_lengths.size() * sizeof(int), cudaMemcpyHostToDevice));
+
+        // Output buffer: best_sum per (sample_in_batch, signature)
+        const int total_pairs = batch_len * num_sigs;
+        int *d_best_sums = nullptr;
+        CUDA_CHECK(cudaMalloc(&d_best_sums, total_pairs * sizeof(int)));
+
+        // Launch kernel: thread-per-pair
+        const int threadsPerBlock = 256;
+        int blocks = (total_pairs + threadsPerBlock - 1) / threadsPerBlock;
+        if (blocks <= 0) blocks = 1;
+        if (blocks > 65535) blocks = 65535;
+
+        pair_scan_kernel<<<blocks, threadsPerBlock>>>(
+            d_samples, d_quals, d_s_offsets, d_s_lengths, batch_len,
+            d_sigs, d_g_offsets, d_g_lengths, num_sigs,
+            d_best_sums
+        );
+        CUDA_CHECK(cudaGetLastError());
+        CUDA_CHECK(cudaDeviceSynchronize());
+
+        // Bring back best sums for the batch
+        std::vector<int> h_best_sums(total_pairs);
+        CUDA_CHECK(cudaMemcpy(h_best_sums.data(), d_best_sums, total_pairs * sizeof(int), cudaMemcpyDeviceToHost));
+
+        // For each sample in batch, pick the best signature (avg Phred; tie → lexicographic by name)
+        for (int bi = 0; bi < batch_len; ++bi) {
+            double best_score = -1.0;
+            int    best_sig   = -1;
+
+            for (int gi = 0; gi < num_sigs; ++gi) {
+                const int best_sum = h_best_sums[bi * num_sigs + gi];
+                if (best_sum < 0) continue; // no match for this pair
+
+                const int g_len = h_g_lengths[gi];
+                const double avg = double(best_sum) / double(g_len);
+
+                if (avg > best_score) {
+                    best_score = avg;
+                    best_sig   = gi;
+                } else if (avg == best_score && best_sig >= 0) {
+                    if (sig_names[gi] < sig_names[best_sig]) best_sig = gi;
+                }
+            }
+
+            if (best_sig >= 0) {
+                const size_t global_sample_idx = batch_start + size_t(bi);
+                MatchResult r;
+                r.sample_name    = sample_names[global_sample_idx];
+                r.signature_name = sig_names[best_sig];
+                r.match_score    = best_score;
+                r.integrity_hash = integrity_hash[global_sample_idx];
+                matches.push_back(std::move(r));
+            }
+            // else: this sample had no matching signature → emit nothing
+        }
+
+        // Free batch device buffers
+        CUDA_CHECK(cudaFree(d_best_sums));
+        CUDA_CHECK(cudaFree(d_samples));
+        CUDA_CHECK(cudaFree(d_quals));
+        CUDA_CHECK(cudaFree(d_s_offsets));
+        CUDA_CHECK(cudaFree(d_s_lengths));
+    }
+
+    // Free resident signature buffers
     CUDA_CHECK(cudaFree(d_sigs));
+    CUDA_CHECK(cudaFree(d_g_offsets));
+    CUDA_CHECK(cudaFree(d_g_lengths));
 }
 
