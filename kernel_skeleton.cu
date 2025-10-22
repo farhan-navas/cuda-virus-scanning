@@ -94,7 +94,7 @@ void pair_scan_kernel(const char* __restrict__ samples_flat,
         {
             const char s0 = s_ptr[0];
             const char g0 = sig_ptr[0];
-            if (g0 != 'N' && s0 != 'N' && s0 != g0) continue;
+            if (g0 != 'N' && s0 != g0) continue;
         }
 
         // Optional sampled check for long signatures
@@ -104,7 +104,7 @@ void pair_scan_kernel(const char* __restrict__ samples_flat,
             for (int j = 0; j < g_len; j += 4) {
                 const char s = s_ptr[j];
                 const char g = sig_ptr[j];
-                if (g != 'N' && s != 'N' && s != g) { ok = false; break; }
+                if (g != 'N' && s != g) { ok = false; break; }
             }
             if (!ok) continue;
         }
@@ -114,7 +114,7 @@ void pair_scan_kernel(const char* __restrict__ samples_flat,
         for (int j = 0; j < g_len; ++j) {
             const char s = s_ptr[j];
             const char g = sig_ptr[j];
-            if (g != 'N' && s != 'N' && s != g) { ok = false; break; }
+            if (g != 'N' && s != g) { ok = false; break; }
         }
         if (!ok) continue;
 
@@ -265,7 +265,7 @@ void runMatcher(const std::vector<klibpp::KSeq>& samples,
         CUDA_CHECK(cudaMalloc(&d_best_sums, total_pairs * sizeof(int)));
 
         // Launch kernel: thread-per-pair
-        const int threadsPerBlock = 256;
+        const int threadsPerBlock = 1024;
         int blocks = (total_pairs + threadsPerBlock - 1) / threadsPerBlock;
         if (blocks <= 0) blocks = 1;
         if (blocks > 65535) blocks = 65535;
@@ -282,39 +282,25 @@ void runMatcher(const std::vector<klibpp::KSeq>& samples,
         std::vector<int> h_best_sums(total_pairs);
         CUDA_CHECK(cudaMemcpy(h_best_sums.data(), d_best_sums, total_pairs * sizeof(int), cudaMemcpyDeviceToHost));
 
-        // For each sample in batch, pick the best signature (avg Phred; tie → lexicographic by name)
-        for (int bi = 0; bi < batch_len; ++bi) {
-            double best_score = -1.0;
-            int    best_sig   = -1;
+	for (int bi = 0; bi < batch_len; ++bi) {
+	    const size_t global_sample_idx = batch_start + size_t(bi);
+	    for (int gi = 0; gi < num_sigs; ++gi) {
+		const int best_sum = h_best_sums[bi * num_sigs + gi];
+		if (best_sum < 0) continue; // no match for this pair
 
-            for (int gi = 0; gi < num_sigs; ++gi) {
-                const int best_sum = h_best_sums[bi * num_sigs + gi];
-                if (best_sum < 0) continue; // no match for this pair
+		const int g_len = h_g_lengths[gi];
+		const double avg = double(best_sum) / double(g_len);
 
-                const int g_len = h_g_lengths[gi];
-                const double avg = double(best_sum) / double(g_len);
+		MatchResult r;
+		r.sample_name    = sample_names[global_sample_idx];
+		r.signature_name = sig_names[gi];
+		r.match_score    = avg;
+		r.integrity_hash = integrity_hash[global_sample_idx];
+		matches.push_back(std::move(r));
+	    }
+	}
 
-                if (avg > best_score) {
-                    best_score = avg;
-                    best_sig   = gi;
-                } else if (avg == best_score && best_sig >= 0) {
-                    if (sig_names[gi] < sig_names[best_sig]) best_sig = gi;
-                }
-            }
-
-            if (best_sig >= 0) {
-                const size_t global_sample_idx = batch_start + size_t(bi);
-                MatchResult r;
-                r.sample_name    = sample_names[global_sample_idx];
-                r.signature_name = sig_names[best_sig];
-                r.match_score    = best_score;
-                r.integrity_hash = integrity_hash[global_sample_idx];
-                matches.push_back(std::move(r));
-            }
-            // else: this sample had no matching signature → emit nothing
-        }
-
-        // Free batch device buffers
+	// Free batch device buffers
         CUDA_CHECK(cudaFree(d_best_sums));
         CUDA_CHECK(cudaFree(d_samples));
         CUDA_CHECK(cudaFree(d_quals));
